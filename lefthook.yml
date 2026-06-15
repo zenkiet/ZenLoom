@@ -1,0 +1,14 @@
+pre-commit:
+  parallel: true
+  jobs:
+    - name: vet
+      glob: "*.go"
+      run: go vet ./...
+    - name: build
+      glob: "*.go"
+      run: go build ./...
+
+pre-push:
+  jobs:
+    - name: test
+      run: go test ./...

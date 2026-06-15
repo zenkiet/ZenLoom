@@ -1,0 +1,202 @@
+x-logging: &default-logging
+  driver: "json-file"
+  options:
+    max-size: "${LOG_MAX_SIZE:-20m}"
+    max-file: "${LOG_MAX_FILE:-10}"
+    compress: "true"
+
+services:
+  db:
+    deploy:
+      replicas: 1
+    image: postgres:18-alpine
+    shm_size: 1g
+    restart: ${RESTART_POLICY}
+    networks:
+      - zenloom-net
+    volumes:
+      - ${DATA_PATH}/windmill/db:/var/lib/postgresql
+    expose:
+      - 5432
+    environment:
+      POSTGRES_PASSWORD: windmill
+      POSTGRES_DB: windmill
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    logging: *default-logging
+
+  windmill_server:
+    image: ghcr.io/windmill-labs/windmill:${WM_TAG}
+    pull_policy: always
+    deploy:
+      replicas: 1
+    restart: ${RESTART_POLICY}
+    networks:
+      - zenloom-net
+    expose:
+      - 8000
+      - 2525
+    environment:
+      - DATABASE_URL=${DATABASE_URL}
+      - MODE=server
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes:
+      - ${DATA_PATH}/windmill/logs:/tmp/windmill/logs
+    logging: *default-logging
+
+  windmill_worker:
+    image: ghcr.io/windmill-labs/windmill:${WM_TAG}
+    pull_policy: always
+    deploy:
+      replicas: 3
+      resources:
+        limits:
+          memory: 2048M
+    restart: ${RESTART_POLICY}
+    privileged: true
+    environment:
+      - DATABASE_URL=${DATABASE_URL}
+      - MODE=worker
+      - WORKER_GROUP=default
+      - FAVOR_UNSHARE_PID=true
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - zenloom-net
+    volumes:
+      - ${DATA_PATH}/windmill/cache:/tmp/windmill/cache
+      - ${DATA_PATH}/windmill/logs:/tmp/windmill/logs
+      - /var/run/docker.sock:/var/run/docker.sock
+    logging: *default-logging
+
+  windmill_worker_native:
+    image: ghcr.io/windmill-labs/windmill:${WM_TAG}
+    pull_policy: always
+    deploy:
+      replicas: 1
+      resources:
+        limits:
+          memory: 2048M
+    restart: ${RESTART_POLICY}
+    environment:
+      - DATABASE_URL=${DATABASE_URL}
+      - MODE=worker
+      - WORKER_GROUP=native
+      - NATIVE_MODE=true
+      - SLEEP_QUEUE=200
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - zenloom-net
+    volumes:
+      - ${DATA_PATH}/windmill/logs:/tmp/windmill/logs
+    logging: *default-logging
+
+  # This worker is specialized for reports or scraping jobs. It is assigned the "reports" worker group which has an init script that installs chromium and can be targeted by using the "chromium" worker tag.
+  # windmill_worker_reports:
+  #   image: ghcr.io/windmill-labs/windmill:${WM_TAG}
+  #   pull_policy: always
+  #   deploy:
+  #     replicas: 1
+  #     resources:
+  #       limits:
+  #         memory: 2048M
+  #         # for GB, use syntax '2Gi'
+  #   restart: ${RESTART_POLICY}
+  #   # Uncomment to enable PID namespace isolation (recommended for security)
+  #   # Requires privileged mode for --mount-proc flag
+  #   # See: https://www.windmill.dev/docs/advanced/security_isolation
+  #   privileged: true
+  #   environment:
+  #     - DATABASE_URL=${DATABASE_URL}
+  #     - MODE=worker
+  #     - WORKER_GROUP=reports
+  #     - FAVOR_UNSHARE_PID=true
+  #   depends_on:
+  #     db:
+  #       condition: service_healthy
+  #   # to mount the worker folder to debug, KEEP_JOB_DIR=true and mount /tmp/windmill
+  #   volumes:
+  #     - worker_dependency_cache:/tmp/windmill/cache
+  #     - worker_logs:/tmp/windmill/logs
+
+  # The indexer powers full-text job and log search, an EE feature.
+  windmill_indexer:
+    image: ghcr.io/windmill-labs/windmill:${WM_TAG}
+    pull_policy: always
+    deploy:
+      replicas: 0 # set to 1 to enable full-text job and log search
+    restart: ${RESTART_POLICY}
+    networks:
+      - zenloom-net
+    expose:
+      - 8002
+    environment:
+      - PORT=8002
+      - DATABASE_URL=${DATABASE_URL}
+      - MODE=indexer
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes:
+      - ${DATA_PATH}/windmill/search:/tmp/windmill/search
+      - ${DATA_PATH}/windmill/logs:/tmp/windmill/logs
+    logging: *default-logging
+
+  # Combined extra services: LSP, Multiplayer, and Debugger
+  # Each service can be enabled/disabled via environment variables:
+  #   - ENABLE_LSP=true (default) - Language Server Protocol for code intelligence
+  #   - ENABLE_MULTIPLAYER=false - Real-time collaboration (Enterprise Edition)
+  #   - ENABLE_DEBUGGER=false - Interactive debugging via DAP WebSocket
+  windmill_extra:
+    image: ghcr.io/windmill-labs/windmill-extra:${WM_TAG}
+    pull_policy: always
+    restart: ${RESTART_POLICY}
+    networks:
+      - zenloom-net
+    expose:
+      - 3001 # LSP
+      - 3002 # Multiplayer
+      - 3003 # Debugger
+    environment:
+      - ENABLE_LSP=true
+      - ENABLE_MULTIPLAYER=false # Set to true to enable multiplayer (Enterprise Edition)
+      - ENABLE_DEBUGGER=true # Set to true to enable debugger
+      - DEBUGGER_PORT=3003 # Debugger service port
+      - ENABLE_NSJAIL=false # Set to true for nsjail sandboxing (requires privileged: true)
+      - REQUIRE_SIGNED_DEBUG_REQUESTS=false # Set to true to require JWT tokens for debug sessions
+      - WINDMILL_BASE_URL=http://windmill_server:8000
+    volumes:
+      - ${DATA_PATH}/windmill/lsp:/pyls/.cache
+    logging: *default-logging
+
+  caddy:
+    image: ghcr.io/windmill-labs/caddy-l4:${WM_TAG}
+    restart: ${RESTART_POLICY}
+    networks:
+      - zenloom-net
+    # Configure the mounted Caddyfile and the exposed ports or use another reverse proxy if needed
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile
+      - ${DATA_PATH}/windmill/caddy:/data
+      # - ./certs:/certs # Provide custom certificate files like cert.pem and key.pem to enable HTTPS - See the corresponding section in the Caddyfile
+    ports:
+      - ${WM_PORT}:80
+      # - 25:25
+      # - 443:443 # Uncomment to enable HTTPS handling by Caddy
+    environment:
+      - BASE_URL=":80"
+      # - BASE_URL=":443" # uncomment and comment line above to enable HTTPS via custom certificate and key files
+      - BASE_URL=${WM_BASE_URL} # Uncomment and comment line above to enable HTTPS handling by Caddy
+    logging: *default-logging
+
+networks:
+  zenloom-net:
+    external: true

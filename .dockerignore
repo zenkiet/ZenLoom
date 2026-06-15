@@ -1,0 +1,12 @@
+.git
+.github
+.agents
+.factory
+.mcp.json
+plans
+data
+docker/plane
+docker/metabase
+docker/windmil
+*.md
+skills-lock.json
